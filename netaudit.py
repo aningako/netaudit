@@ -21,7 +21,7 @@ import string, struct, subprocess, sys, tempfile, textwrap, threading, time
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, wait
 
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 IS_MAC = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
 IS_BSD = sys.platform.startswith(("freebsd", "openbsd", "netbsd"))
@@ -2180,22 +2180,17 @@ class PfStateSampler:
                 if not hd:
                     continue
                 b = re.search(r"(\d+):(\d+) bytes", line)
-                if b:
-                    hd_bytes = (int(b.group(1)), int(b.group(2)))
-                    hd = (hd, hd_bytes)
-                    continue
-                i = re.search(r"id: ([0-9a-f]+)", line)
-                if not i or not isinstance(hd, tuple):
-                    continue
-                (m, (a_b, b_b)) = hd
-                hd = None
+                if not b:
+                    continue                           # wscale / id / origif lines
+                m, hd = hd, None
+                a_b, b_b = int(b.group(1)), int(b.group(2))
                 ifn, proto, left, left_orig, arrow, right, right_orig = m.groups()
                 if arrow == "->":
                     # FreeBSD prints "stack (wire)": client first, NAT address in brackets; accept either order
                     a_ip, a_port = self._ip(left)
-                    b_ip, _ = self._ip(left_orig) if left_orig else (None, "")
+                    b_ip, b_port = self._ip(left_orig) if left_orig else (None, "")
                     if b_ip and ip_class(a_ip) != "private" and ip_class(b_ip) == "private":
-                        a_ip, b_ip = b_ip, a_ip
+                        (a_ip, a_port), (b_ip, b_port) = (b_ip, b_port), (a_ip, a_port)
                     src_ip, sport, nat_ip = a_ip, a_port, (b_ip or a_ip)
                     dst_ip, dport = self._ip(right)
                 else:                                  # inbound copy on the LAN side: "dst <- src"
