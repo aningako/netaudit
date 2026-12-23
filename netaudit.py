@@ -15,7 +15,7 @@ import string, struct, subprocess, sys, tempfile, textwrap, threading, time
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, wait
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 IS_MAC = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
 IS_BSD = sys.platform.startswith(("freebsd", "openbsd", "netbsd"))
@@ -1195,10 +1195,14 @@ def findings(R, args):
     F = []
     add = lambda sev, title, detail="": F.append({"sev": sev, "title": title, "detail": detail})
     gw = R.get("gateway")
+    wsl_nat = IS_WSL and gw and ip_class(gw) == "private" and ipaddress.ip_address(gw) in ipaddress.ip_network("172.16.0.0/12")
+    if wsl_nat:
+        add("info", "WSL2 NAT mode: the 'gateway' is the Windows host, not your router",
+            "LAN results show the virtual switch; set networkingMode=mirrored in %UserProfile%\\.wslconfig to see the real network. Speed tests still measure the real line.")
     if not gw:
         add("high", "no default gateway", "this host has no default route: no internet path")
     gp = R.get("gw_ping") or {}
-    if gw and gp:
+    if gw and gp and not wsl_nat:
         if gp.get("recv", 0) == 0:
             add("med", "gateway does not answer ping", "ICMP blocked or gateway unreachable")
         else:
@@ -1271,7 +1275,7 @@ def findings(R, args):
         add("low", f"interface errors on {R.get('gw_iface')}: rx {cnt.get('rx_err', 0)} / tx {cnt.get('tx_err', 0)}",
             "bad cable, duplex mismatch or radio trouble")
     gi = (R.get("ifs") or {}).get(R.get("gw_iface") or "", {})
-    link = gi.get("speed") or (w.get("tx_rate") if w else None)
+    link = None if wsl_nat else (gi.get("speed") or (w.get("tx_rate") if w else None))
     if args.plan and link and link < args.plan:
         add("high", f"this host's link ({link:.0f} Mbps) is slower than the {args.plan} Mbps plan",
             "speed tests from this machine can never reach the plan: test from a wired 1G+ host")
@@ -2887,6 +2891,8 @@ def cmd_speed(args):
     gi = ifs.get(gif, {})
     w = wifi_info(gif) if gi.get("kind") == "wifi" else {}
     link = gi.get("speed") or w.get("tx_rate")
+    if IS_WSL and gw and ip_class(gw) == "private" and ipaddress.ip_address(gw) in ipaddress.ip_network("172.16.0.0/12"):
+        link = None  # WSL2 NAT: virtual 10G link, the real NIC is on the Windows side
     if args.bind is None and args.iface and gi.get("ipv4"):
         args.bind = gi["ipv4"][0].split("/")[0]
     ctx = {"gw": gw, "gif": gif, "link": link, "kind": gi.get("kind", "?")}
