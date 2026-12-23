@@ -15,7 +15,7 @@ import string, struct, subprocess, sys, tempfile, textwrap, threading, time
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, wait
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 IS_MAC = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
 IS_WSL = IS_LINUX and "microsoft" in platform.release().lower()
@@ -312,7 +312,10 @@ def default_routes():
         if gw or dev:
             routes.append({"gateway": gw.group(1) if gw else None, "iface": dev.group(1) if dev else None, "metric": 0})
     else:
-        for line in run(["ip", "-4", "route", "show", "default"]).splitlines():
+        out = run(["ip", "-4", "route", "show", "default"])
+        if not out.strip():
+            out = "\n".join(l for l in run(["ip", "-4", "route", "show", "table", "all"]).splitlines() if l.startswith("default"))
+        for line in out.splitlines():
             gw = re.search(r"via (\S+)", line)
             dev = re.search(r"dev (\S+)", line)
             met = re.search(r"metric (\d+)", line)
@@ -1759,6 +1762,8 @@ def proc_name(name, pid):
 
 
 def cmd_live(args):
+    if args.cmd == "gateway" or (is_router() and not args.host_view and not args.sniff):
+        return cmd_gateway(args)
     routes = default_routes()
     ifs = interfaces()
     gif = args.iface or (routes[0]["iface"] if routes else None)
@@ -2004,6 +2009,423 @@ def _in(ip, net):
         return ipaddress.ip_address(ip) in net
     except ValueError:
         return False
+
+
+# ─────────────────────────────────────────────── gateway mode (router: UDM / Linux) ──
+def is_router():
+    return IS_LINUX and os.access("/proc/net/nf_conntrack", os.R_OK) and readf("/proc/sys/net/ipv4/ip_forward") == "1"
+
+
+def wan_links(ifs):
+    wans, seen = [], set()
+    for line in run(["ip", "-4", "route", "show", "table", "all"]).splitlines():
+        if not line.startswith("default"):
+            continue
+        dev = re.search(r"dev (\S+)", line)
+        via = re.search(r"via (\S+)", line)
+        if not dev or dev.group(1) in seen:
+            continue
+        d = dev.group(1)
+        seen.add(d)
+        ip = ((ifs.get(d) or {}).get("ipv4") or [""])[0].split("/")[0]
+        tb = re.search(r"table (\S+)", line)
+        wans.append({"iface": d, "gw": via.group(1) if via else None, "ip": ip, "table": tb.group(1) if tb else "main"})
+    return wans
+
+
+def wan_marks(wans):
+    """policy routing: fwmark → WAN iface (UDM marks each flow with its WAN)"""
+    by_table = {w["table"]: w["iface"] for w in wans}
+    marks = []
+    for line in run(["ip", "-4", "rule"]).splitlines():
+        m = re.search(r"fwmark (0x[0-9a-f]+)(?:/(0x[0-9a-f]+))? lookup (\S+)", line)
+        if m and m.group(3) in by_table:
+            marks.append((int(m.group(1), 16), int(m.group(2) or "0xffffffff", 16), by_table[m.group(3)]))
+    return marks
+
+
+def parse_plans(plan_arg, wans):
+    if not plan_arg:
+        return {}
+    if "=" not in str(plan_arg):
+        return {w["iface"]: int(plan_arg) for w in wans}
+    out = {}
+    for part in str(plan_arg).split(","):
+        k, _, v = part.partition("=")
+        if v.strip().isdigit():
+            out[k.strip()] = int(v)
+    return out
+
+
+def dhcp_names():
+    names = {}
+    for path in ("/run/dnsmasq.lease", "/data/udapi-config/dnsmasq.lease", "/var/lib/misc/dnsmasq.leases",
+                 "/var/lib/dhcp/dhcpd.leases"):
+        for line in readf(path).splitlines():
+            p = line.split()
+            if len(p) >= 4 and p[3] != "*":
+                names[p[2]] = {"name": p[3], "mac": mac_norm(p[1])}
+    return names
+
+
+class GatewaySampler:
+    """per-device WAN usage from the router's conntrack byte counters (nf_conntrack_acct=1)"""
+
+    def __init__(self, wans, ifs, interval=1.0):
+        self.wan_by_ip = {w["ip"]: w["iface"] for w in wans if w["ip"]}
+        self.marks = wan_marks(wans)
+        self.default_wan = wans[0]["iface"] if wans else "?"
+        self.own = set()
+        self.lans = []
+        for n, i in ifs.items():
+            for a in i.get("ipv4", []):
+                try:
+                    itf = ipaddress.ip_interface(a)
+                except ValueError:
+                    continue
+                self.own.add(str(itf.ip))
+                if n not in {w["iface"] for w in wans} and not itf.ip.is_loopback and itf.network.prefixlen < 32:
+                    self.lans.append(itf.network)
+        self.interval = interval
+        self.prev = {}
+        self.lock = threading.Lock()
+        self.latest = None
+        self.acct = readf("/proc/sys/net/netfilter/nf_conntrack_acct") == "1"
+        self.flows = 0
+        self.parse_ms = 0
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _wan_of(self, tok):
+        for t in tok:
+            if t.startswith("mark="):
+                try:
+                    mk = int(t[5:])
+                except ValueError:
+                    break
+                for val, mask, dev in self.marks:
+                    if mk & mask == val:
+                        return dev
+                break
+        return self.default_wan
+
+    def _lan(self, ip):
+        try:
+            a = ipaddress.ip_address(ip)
+        except ValueError:
+            return False
+        return any(a in n for n in self.lans)
+
+    def _loop(self):
+        while True:
+            t = time.time()
+            try:
+                with open("/proc/net/nf_conntrack") as f:
+                    lines = f.readlines()
+            except OSError:
+                lines = []
+            cur = {}
+            devs = defaultdict(lambda: {"down": 0, "up": 0, "wan": set(), "flows": 0})
+            flows = []
+            for line in lines:
+                tok = line.split()
+                if len(tok) < 6 or tok[0] != "ipv4":
+                    continue
+                proto = tok[2]
+                o, r = {}, {}
+                for x in tok:
+                    k, eq, v = x.partition("=")
+                    if not eq or k not in ("src", "dst", "sport", "dport", "bytes"):
+                        continue
+                    (o if k not in o else r)[k] = v
+                if "bytes" not in o or "src" not in r:
+                    continue
+                key = (proto, o["src"], o["dst"], o.get("sport"), o.get("dport"))
+                ob, rb = int(o["bytes"]), int(r.get("bytes", 0))
+                cur[key] = (ob, rb)
+                if r.get("dst") in self.wan_by_ip and o["src"] not in self.own:      # LAN client → internet (SNAT)
+                    client, remote, port, wan, snat = o["src"], o["dst"], o.get("dport"), self.wan_by_ip[r["dst"]], True
+                elif o["dst"] in self.wan_by_ip and self._lan(r["src"]):           # internet → port-forward (DNAT)
+                    client, remote, port, wan, snat = r["src"], o["src"], o.get("dport"), self.wan_by_ip[o["dst"]], False
+                elif o["src"] in self.own or o["dst"] in self.own or o["src"].startswith("127."):
+                    continue
+                else:                                                               # routed, NAT done upstream
+                    sl, dl = self._lan(o["src"]), self._lan(o["dst"])
+                    if sl == dl:
+                        continue                                                    # inter-VLAN or transit
+                    if sl:
+                        client, remote, port, snat = o["src"], o["dst"], o.get("dport"), True
+                    else:
+                        client, remote, port, snat = o["dst"], o["src"], o.get("dport"), False
+                    wan = self._wan_of(tok)
+                pv = self.prev.get(key)
+                if pv is None:
+                    if not self.prev:
+                        continue
+                    pv = (0, 0)
+                d_o, d_r = ob - pv[0], rb - pv[1]
+                if d_o < 0 or d_r < 0:
+                    d_o, d_r = ob, rb
+                dd, du = (d_r, d_o) if snat else (d_o, d_r)
+                d = devs[client]
+                d["flows"] += 1
+                if dd or du:
+                    d["down"] += dd
+                    d["up"] += du
+                    d["wan"].add(wan)
+                    flows.append((dd + du, client, remote, port, proto, dd, du, wan))
+            first = not self.prev
+            self.prev = cur
+            self.flows = len(cur)
+            self.parse_ms = (time.time() - t) * 1000
+            if not first:
+                flows.sort(reverse=True)
+                with self.lock:
+                    self.latest = (time.time(), dict(devs), flows[:50])
+            time.sleep(max(0.1, self.interval - (time.time() - t)))
+
+    def take(self):
+        with self.lock:
+            v, self.latest = self.latest, None
+        return v
+
+
+class IfacePinger(Pinger):
+    def __init__(self, host, iface, interval=1.0):
+        self.host = host
+        self.samples = deque(maxlen=4000)
+        self.p = subprocess.Popen(["ping", "-n", "-O", "-i", str(interval), "-I", iface, host], stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True, env=ENV, bufsize=1)
+        threading.Thread(target=self._read, daemon=True).start()
+
+
+def cmd_gateway(args):
+    ifs = interfaces()
+    wans = wan_links(ifs)
+    if not wans:
+        print(c("no WAN default routes found", "bad"))
+        return
+    plans = parse_plans(args.plan_map, wans)
+    gs = GatewaySampler(wans, ifs, args.interval)
+    pingers = {w["iface"]: IfacePinger(w["gw"], w["iface"]) for w in wans if w["gw"]}
+    leases = dhcp_names()
+    neigh = arp_table()
+    host = socket.gethostname()
+    names = {}
+    namer = ThreadPoolExecutor(4)
+
+    def rname(ip):
+        if ip not in names:
+            names[ip] = None
+
+            def lk():
+                try:
+                    names[ip] = socket.gethostbyaddr(ip)[0]
+                except Exception:
+                    names[ip] = ""
+            namer.submit(lk)
+        return names.get(ip) or ""
+
+    def dname(ip):
+        l = leases.get(ip)
+        return (l or {}).get("name") or rname(ip).split(".")[0]
+
+    def dmac(ip):
+        return (leases.get(ip) or {}).get("mac") or (neigh.get(ip) or {}).get("mac") or ""
+
+    wh = {w["iface"]: {"down": deque(maxlen=300), "up": deque(maxlen=300), "peak": [0, 0], "tot": [0, 0], "prev": iface_bytes(w["iface"])} for w in wans}
+    dev_tot = defaultdict(lambda: [0, 0])
+    dev_now, dev_wan, dev_flows = {}, defaultdict(set), {}
+    dev_hist = defaultdict(lambda: deque(maxlen=12))
+    top_flows = []
+    cov = deque(maxlen=10)
+    t_start = time.time()
+    prev_t = time.time()
+    sort_modes = ["now", "total"]
+    sort_i = 0
+    paused = False
+    logf = lw = None
+    if args.log:
+        new = not os.path.exists(args.log)
+        logf = open(args.log, "a", newline="")
+        lw = csv.writer(logf)
+        if new:
+            lw.writerow(["time", "kind", "name", "ip", "wan", "down_mbps", "up_mbps"])
+    deadline = time.time() + args.duration if args.duration else None
+    old = None
+    interactive = TTY and sys.stdin.isatty()
+    if interactive:
+        import termios, tty
+        old = termios.tcgetattr(sys.stdin)
+        tty.setcbreak(sys.stdin.fileno())
+    if TTY:
+        sys.stdout.write("\x1b[?1049h\x1b[?25l")
+    try:
+        while True:
+            end = time.time() + args.interval
+            while time.time() < end:
+                if old:
+                    r = select.select([sys.stdin], [], [], max(0, end - time.time()))[0]
+                    if r:
+                        ch = sys.stdin.read(1).lower()
+                        if ch == "q":
+                            return
+                        if ch == "s":
+                            sort_i = (sort_i + 1) % len(sort_modes)
+                        if ch == "p":
+                            paused = not paused
+                        if ch == "r":
+                            dev_tot.clear()
+                            t_start = time.time()
+                            for w in wh.values():
+                                w["tot"], w["peak"] = [0, 0], [0, 0]
+                else:
+                    time.sleep(max(0, end - time.time()))
+            if deadline and time.time() >= deadline:
+                return
+            now = time.time()
+            dt = max(0.2, now - prev_t)
+            prev_t = now
+            wan_rx = 0
+            for w in wans:
+                h = wh[w["iface"]]
+                cur = iface_bytes(w["iface"])
+                d_in = d_out = 0
+                if cur and h["prev"]:
+                    d_in, d_out = max(0, cur[0] - h["prev"][0]) * 8 / dt, max(0, cur[1] - h["prev"][1]) * 8 / dt
+                h["prev"] = cur
+                if not paused:
+                    h["down"].append(d_in)
+                    h["up"].append(d_out)
+                    h["peak"] = [max(h["peak"][0], d_in), max(h["peak"][1], d_out)]
+                    h["tot"][0] += d_in * dt / 8
+                    h["tot"][1] += d_out * dt / 8
+                    wan_rx += d_in
+                    if lw:
+                        lw.writerow([time.strftime("%Y-%m-%d %H:%M:%S"), "wan", w["iface"], w["ip"], w["iface"], f"{d_in / 1e6:.2f}", f"{d_out / 1e6:.2f}"])
+            snap = gs.take()
+            if snap and not paused:
+                _, devs, flows = snap
+                dev_now = {}
+                for ip, d in devs.items():
+                    dev_now[ip] = (d["down"] * 8 / args.interval, d["up"] * 8 / args.interval)
+                    dev_flows[ip] = d["flows"]
+                    if d["down"] or d["up"]:
+                        dev_tot[ip][0] += d["down"]
+                        dev_tot[ip][1] += d["up"]
+                        dev_wan[ip] |= d["wan"]
+                for ip in set(dev_hist) | set(dev_now):
+                    dev_hist[ip].append(sum(dev_now.get(ip, (0, 0))))
+                top_flows = flows
+                seen = sum(v[0] for v in dev_now.values())
+                if wan_rx > 2e5:
+                    cov.append(min(1.5, seen / wan_rx))
+                if lw:
+                    for ip, (dn, up) in dev_now.items():
+                        if dn + up > 1e5:
+                            lw.writerow([time.strftime("%Y-%m-%d %H:%M:%S"), "device", dname(ip), ip, "+".join(sorted(dev_wan[ip])), f"{dn / 1e6:.2f}", f"{up / 1e6:.2f}"])
+            if logf:
+                logf.flush()
+            if not TTY:
+                continue
+            # ── draw ──
+            Wt, Ht = term()
+            W = min(Wt, 150)
+            L = []
+            title = (grad(" NETAUDIT ", bold=True) + c("gateway", "pink", True) + c(" ▸ ", "mute") + c(host, "fg", True)
+                     + c(f"  {len(wans)} WAN · {len(leases)} leases · {gs.flows} flows", "dim"))
+            right = c(time.strftime("%H:%M:%S"), "dim") + ("  " + c(" PAUSED ", "warn", True) if paused else "")
+            L.append(title + " " * max(1, W - vlen(title) - vlen(right)) + right)
+            L.append("")
+            sw = max(8, W - (100 if plans else 76))
+            body = []
+            for w in wans:
+                h = wh[w["iface"]]
+                pl = plans.get(w["iface"])
+                gl = pingers[w["iface"]].since(now - 2) if w["iface"] in pingers else []
+                glat = next((x for x in reversed(gl) if x is not None), None) if gl else None
+                head = c(f"{w['iface']:<9}", "acc2", True) + c(f"{w['ip']:<15}", "dim")
+                for arrow, key, hist, pk in (("↓", "acc", h["down"], h["peak"][0]), ("↑", "acc2", h["up"], h["peak"][1])):
+                    v = hist[-1] if hist else 0
+                    top_ = max(pl * 1e6 if pl else 0, max(hist) if hist else 1, 1)
+                    row = (head if arrow == "↓" else " " * 24) + c(f" {arrow} ", key, True) + pad(c(hbits(v), key, True), 11, True) + " " + spark(hist, sw, hi=top_)
+                    row += c("  peak ", "dim") + pad(hbits(pk), 10, True)
+                    if pl:
+                        f_ = v / (pl * 1e6)
+                        row += "  " + bar(f_, 10, "acc", "warn" if f_ > .8 else "acc2") + c(f" {f_ * 100:3.0f}% of {pl}", "warn" if f_ > .8 else "fg")
+                    if arrow == "↓":
+                        row += c("   gw ", "dim") + c(ms(glat), lat_rgb(glat, 5, 40))
+                    else:
+                        row += c(f"   Σ ↓{hbytes(h['tot'][0])} ↑{hbytes(h['tot'][1])}", "dim")
+                    body.append(row)
+            L += panel("WAN LINKS", body, W, accent="pink", sub=f"session {hdur(now - t_start)}" + ("" if plans else " · --plan 1000 for % of plan"))
+            rows_left = max(4, Ht - len(L) - 7)
+            ndev = max(3, int(rows_left * 0.62))
+            nfl = max(2, rows_left - ndev - 1)
+            mode = sort_modes[sort_i]
+            keyf = (lambda ip: -(sum(dev_now.get(ip, (0, 0))) * 1e6 + sum(dev_tot[ip]))) if mode == "now" else (lambda ip: -sum(dev_tot[ip]))
+            tot_now = sum(sum(v) for v in dev_now.values()) or 1
+            rows = []
+            for ip in sorted(dev_tot, key=keyf)[:ndev]:
+                n_ = dev_now.get(ip, (0, 0))
+                mac = dmac(ip)
+                rows.append([c(ip, "fg"), c(dname(ip) or "—", "fg", True), c(oui(mac)[:18] if mac else "", "acc2"), c("+".join(sorted(dev_wan[ip])), "dim"),
+                             c(hbits(n_[0]), "acc" if n_[0] else "mute"), c(hbits(n_[1]), "acc2" if n_[1] else "mute"),
+                             c(f"{hbytes(dev_tot[ip][0])} / {hbytes(dev_tot[ip][1])}", "fg"), bar(sum(n_) / tot_now, 8), spark(dev_hist[ip], 10)])
+            body = table([("DEVICE", 15, "l"), ("NAME", None, "l"), ("VENDOR", 18, "l"), ("WAN", 9, "l"), ("↓ NOW", 11, "r"), ("↑ NOW", 11, "r"),
+                          ("PULLED ↓ / SENT ↑", 21, "r"), ("SHARE", 8, "l"), ("ACTIVITY", 10, "l")], rows, W - 4)
+            if not rows:
+                body.append(c("collecting… (first sample needs 2 reads)", "dim"))
+            cv = (sum(cov) / len(cov)) if cov else None
+            covtxt = ("coverage ≈100% of WAN ↓" if cv is not None and cv >= 0.92 else f"coverage {cv * 100:.0f}% of WAN ↓") if cv is not None else "coverage —"
+            L += panel("DEVICES ⇄ GATEWAY", body, W, accent="acc", sub=f"{len(dev_tot)} seen · sort: {mode} [s] · {covtxt}")
+            rows = []
+            for _, client, remote, port, proto, dd, du, wan in top_flows[:nfl]:
+                rows.append([c(dname(client) or client, "fg"), c(client, "dim"), c(f"{remote}:{port}", "acc2"), c(rname(remote)[:40], "dim"), c(proto, "dim"),
+                             c(hbits(dd * 8 / args.interval), "acc"), c(hbits(du * 8 / args.interval), "acc2"), c(wan, "dim")])
+            body = table([("FROM", 18, "l"), ("IP", 15, "l"), ("TO", 21, "l"), ("REMOTE NAME", None, "l"), ("", 4, "l"), ("↓ NOW", 11, "r"), ("↑ NOW", 11, "r"), ("WAN", 9, "l")], rows, W - 4)
+            if not rows:
+                body.append(c("no active flows this second", "dim"))
+            L += panel("TOP FLOWS", body, W, accent="acc2", sub="right now")
+            foot = (c(" [q]", "acc") + c("uit ", "dim") + c("[s]", "acc") + c("ort ", "dim") + c("[p]", "acc") + c("ause ", "dim") + c("[r]", "acc") + c("eset ", "dim"))
+            note = f"conntrack {gs.flows} flows parsed in {gs.parse_ms:.0f} ms · LAN→WAN only (inter-VLAN not counted)"
+            if cv is not None and cv < 0.75:
+                note += " · low coverage: hardware offload skips counters"
+            if args.log:
+                note += f" · logging {args.log}"
+            L.append(foot + c("· " + note, "mute"))
+            sys.stdout.write("\x1b[H" + "\n".join(cut(l, Wt) + "\x1b[K" for l in L[:Ht - 1]) + "\x1b[J")
+            sys.stdout.flush()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if TTY:
+            sys.stdout.write("\x1b[?25h\x1b[?1049l")
+            sys.stdout.flush()
+        if old:
+            import termios
+            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old)
+        for p in pingers.values():
+            p.stop()
+        el = time.time() - t_start
+        W = min(term()[0], 120)
+        rows = []
+        for ip in sorted(dev_tot, key=lambda ip: -sum(dev_tot[ip]))[:args.top]:
+            rows.append([c(ip, "fg"), c(dname(ip) or "—", "fg", True), c("+".join(sorted(dev_wan[ip])), "dim"),
+                         c(hbytes(dev_tot[ip][0]), "acc", True), c(hbytes(dev_tot[ip][1]), "acc2"),
+                         c(hbits(dev_tot[ip][0] * 8 / max(1, el)), "dim")])
+        body = [("  ".join(f"{w['iface']} ↓{hbytes(wh[w['iface']]['tot'][0])} ↑{hbytes(wh[w['iface']]['tot'][1])} peak ↓{hbits(wh[w['iface']]['peak'][0])}" for w in wans))]
+        body += table([("DEVICE", 15, "l"), ("NAME", None, "l"), ("WAN", 10, "l"), ("PULLED ↓", 11, "r"), ("SENT ↑", 11, "r"), ("AVG ↓", 11, "r")], rows, W - 4)
+        print("\n".join(panel("SESSION TOTALS", body, W, accent="pink", sub=f"{hdur(el)} · top {args.top}")))
+        if logf:
+            totp = re.sub(r"\.csv$", "", args.log) + ".totals.csv"
+            with open(totp, "w", newline="") as f:
+                tw = csv.writer(f)
+                tw.writerow(["ip", "name", "mac", "wan", "pulled_bytes", "sent_bytes", "seconds"])
+                for ip in sorted(dev_tot, key=lambda ip: -sum(dev_tot[ip])):
+                    tw.writerow([ip, dname(ip), dmac(ip), "+".join(sorted(dev_wan[ip])), dev_tot[ip][0], dev_tot[ip][1], int(el)])
+            logf.close()
+            print(c(f"  per-second log: {args.log} · totals: {totp}", "dim"))
+        namer.shutdown(wait=False)
 
 
 # ─────────────────────────────────────────────── speed test ──
@@ -2354,11 +2776,18 @@ HELP = """
   {cmds}
     {a}           full audit: host, interfaces, Wi-Fi, gateway services, DNS, ISP path, LAN devices, findings + score
     {l}           live dashboard: throughput vs plan, gateway latency, bandwidth per app and per remote host
+                      on a router (UDM / Linux gateway) it switches to gateway mode: every WAN vs its plan,
+                      every device's pulled/sent bytes, top flows (reads conntrack counters, no sniffing)
     {s}           speed test through the gateway: multi-stream, % of ISP plan, bufferbloat, bottleneck hints
     {d}           LAN device discovery: ARP + ping sweep, vendor, names, open ports
 
   {opts}
     --plan MBPS           your ISP plan, e.g. 1000 (live + speed show % of plan, audit flags slow host links)
+                          gateway mode: per WAN, e.g. --plan eth9=1000,eth8.75=500
+    --duration SEC        live: stop after SEC (unattended, with --log); prints session totals per device
+    --interval SEC        live gateway: sample every SEC (default 1; use 2 on very busy routers)
+    --top N               rows in the session totals table (default 25)
+    --host-view           live on a router: show this box's own apps instead of gateway mode
     --up-plan MBPS        upload plan if different (speed)
     --iface IF            use this interface (multi-WAN / several NICs); speed binds to its IP
     --bind IP             source IP for speed tests (pick the WAN when policy routing by source)
@@ -2378,6 +2807,8 @@ HELP = """
     netaudit speed --plan 1000 --every 30 --log isp3.csv      observe it all day
     netaudit live --plan 1000                    who is using the bandwidth right now
     sudo netaudit live --sniff eth1 --plan 1000  per-device usage from a mirror port
+    netaudit live --plan eth9=1000               on the UDM: every device, every WAN
+    netaudit live --duration 3600 --log udm.csv  on the UDM: record 1 hour, totals per device
 """
 
 
@@ -2392,8 +2823,12 @@ def main():
         show_help()
         return
     ap = argparse.ArgumentParser(add_help=False)
-    ap.add_argument("cmd", nargs="?", default="audit", choices=["audit", "live", "speed", "devices"])
-    ap.add_argument("--plan", type=int)
+    ap.add_argument("cmd", nargs="?", default="audit", choices=["audit", "live", "gateway", "speed", "devices"])
+    ap.add_argument("--plan")
+    ap.add_argument("--interval", type=float, default=1.0)
+    ap.add_argument("--duration", type=float)
+    ap.add_argument("--top", type=int, default=25)
+    ap.add_argument("--host-view", action="store_true")
     ap.add_argument("--up-plan", type=int)
     ap.add_argument("--iface")
     ap.add_argument("--bind")
@@ -2411,9 +2846,13 @@ def main():
     ap.add_argument("--out")
     ap.add_argument("--version", action="version", version=VERSION)
     args = ap.parse_args()
+    args.plan_map = args.plan
+    if args.plan:
+        vals = [int(v) for v in re.findall(r"\d+", str(args.plan).split("=")[-1] if "=" not in str(args.plan) else ",".join(x.partition("=")[2] for x in str(args.plan).split(",")))]
+        args.plan = max(vals) if vals else None
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     try:
-        {"audit": cmd_audit, "live": cmd_live, "speed": cmd_speed, "devices": cmd_devices}[args.cmd](args)
+        {"audit": cmd_audit, "live": cmd_live, "gateway": cmd_live, "speed": cmd_speed, "devices": cmd_devices}[args.cmd](args)
     except KeyboardInterrupt:
         sys.stdout.write("\x1b[?25h" if TTY else "")
         print()

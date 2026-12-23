@@ -27,6 +27,22 @@ sudo netaudit live --sniff eth1 --plan 1000              per-device usage of EVE
   mirror/SPAN port of the ISP link to see every device. Python is approximate at full line rate.
 - Speed tests use Cloudflare's speed endpoints (8 parallel HTTPS streams, 10 s each way, first 2 s ignored).
 
+## on the gateway (UDM Pro / any Linux router)
+
+Run `netaudit live` on the router itself and it switches to **gateway mode** (no sniffing, reads the
+kernel's conntrack byte counters, ~16% of one core on a UDM Pro with 4k flows):
+
+```
+netaudit live --plan eth9=1000,eth8.75=500          every WAN vs its plan + every device + top flows
+netaudit live --duration 3600 --log udm.csv         record 1 hour unattended; writes udm.totals.csv
+```
+
+- every WAN (policy-routed multi-WAN too): live ↓/↑, % of plan, latency to each ISP's next hop
+- every device: name (DHCP leases), vendor, which WAN, current ↓/↑, total pulled / sent
+- top flows: which device pulls from which server right now
+- coverage %: device totals vs WAN counters (hardware offload can hide flows from conntrack)
+- counts LAN ↔ internet only; inter-VLAN traffic is skipped
+
 ## options
 
 `--plan MBPS` `--up-plan MBPS` `--iface IF` `--bind IP` `--streams N` `--seconds N` `--every MIN`
