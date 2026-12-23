@@ -33,7 +33,7 @@ Run `netaudit live` on the router itself and it switches to **gateway mode** (no
 kernel's conntrack byte counters, ~16% of one core on a UDM Pro with 4k flows):
 
 ```
-netaudit live --plan eth9=1000,eth8.75=500          every WAN vs its plan + every device + top flows
+netaudit live --plan eth9=1000,eth8=500          every WAN vs its plan + every device + top flows
 netaudit live --duration 3600 --log udm.csv         record 1 hour unattended; writes udm.totals.csv
 ```
 

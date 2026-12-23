@@ -2783,7 +2783,7 @@ HELP = """
 
   {opts}
     --plan MBPS           your ISP plan, e.g. 1000 (live + speed show % of plan, audit flags slow host links)
-                          gateway mode: per WAN, e.g. --plan eth9=1000,eth8.75=500
+                          gateway mode: per WAN, e.g. --plan eth9=1000,eth8=500
     --duration SEC        live: stop after SEC (unattended, with --log); prints session totals per device
     --interval SEC        live gateway: sample every SEC (default 1; use 2 on very busy routers)
     --top N               rows in the session totals table (default 25)
