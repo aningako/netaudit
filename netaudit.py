@@ -15,9 +15,12 @@ import string, struct, subprocess, sys, tempfile, textwrap, threading, time
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, wait
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 IS_MAC = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
+IS_BSD = sys.platform.startswith(("freebsd", "openbsd", "netbsd"))
+BSDISH = IS_MAC or IS_BSD
+IS_PFSENSE = IS_BSD and "pfsense" in (open("/etc/platform").read().lower() if os.path.exists("/etc/platform") else "")
 IS_WSL = IS_LINUX and "microsoft" in platform.release().lower()
 IS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
 TTY = sys.stdout.isatty()
@@ -289,7 +292,13 @@ def host_info():
     h = {"hostname": socket.gethostname(), "user": os.environ.get("SUDO_USER") or os.environ.get("USER") or "?",
          "root": IS_ROOT, "kernel": platform.release(), "arch": platform.machine(), "cpus": os.cpu_count(),
          "python": platform.python_version()}
-    if IS_MAC:
+    if IS_BSD:
+        ver = readf("/etc/version")
+        h["os"] = (f"pfSense {ver} · " if IS_PFSENSE and ver else "") + run(["uname", "-sr"]).strip()
+        m = re.search(r"sec = (\d+)", run(["sysctl", "-n", "kern.boottime"]))
+        h["uptime"] = time.time() - int(m.group(1)) if m else None
+        h["model"] = run(["sysctl", "-n", "hw.model"]).strip()
+    elif IS_MAC:
         h["os"] = f"{run(['sw_vers', '-productName']).strip()} {run(['sw_vers', '-productVersion']).strip()}"
         m = re.search(r"sec = (\d+)", run(["sysctl", "-n", "kern.boottime"]))
         h["uptime"] = time.time() - int(m.group(1)) if m else None
@@ -305,7 +314,7 @@ def host_info():
 
 def default_routes():
     routes = []
-    if IS_MAC:
+    if BSDISH:
         out = run(["route", "-n", "get", "default"])
         gw = re.search(r"gateway:\s*(\S+)", out)
         dev = re.search(r"interface:\s*(\S+)", out)
@@ -345,9 +354,9 @@ def iface_kind(name, hw):
         if "bridge" in h:
             return "bridge"
         return "ethernet"
-    if re.match(r"(utun|tun|tap|wg|ppp|ipsec|tailscale|zt|nordlynx|proton)", name):
+    if re.match(r"(utun|tun|tap|wg|ppp|ipsec|tailscale|zt|nordlynx|proton|ovpn|enc)", name):
         return "vpn"
-    if re.match(r"(docker|br-|virbr|veth|vmnet|bridge|vboxnet|cni|flannel|lxc|anpi|ap\d|awdl|llw|gif|stf|XHC)", name):
+    if re.match(r"(docker|br-|virbr|veth|vmnet|bridge|vboxnet|cni|flannel|lxc|anpi|ap\d|awdl|llw|gif|stf|XHC|pflog|pfsync)", name):
         return "virtual"
     if name.startswith("lo"):
         return "loopback"
@@ -355,14 +364,14 @@ def iface_kind(name, hw):
         return "wifi"
     if name.startswith(("wl", "wlan")):
         return "wifi"
-    if re.match(r"(en|eth|em|eno|ens|enp)", name):
+    if re.match(r"(en|eth|em|eno|ens|enp|igc|igb|ix|ixl|ixgbe|re|bge|vtnet|mlx|cxl|bxe|lagg|vmx)", name):
         return "ethernet"
     return "other"
 
 
 def interfaces():
     ifs = {}
-    if IS_MAC:
+    if BSDISH:
         cur = None
         for line in run(["ifconfig", "-a"]).splitlines():
             m = re.match(r"^(\S+?):\s+flags=\w+<([^>]*)>.*mtu (\d+)", line)
@@ -418,13 +427,14 @@ def interfaces():
 
 def counters():
     res = {}
-    if IS_MAC:
+    if BSDISH:
+        ie = -7 if IS_BSD else -6  # FreeBSD has an extra Idrop column
         for line in run(["netstat", "-ibn"]).splitlines()[1:]:
             p = line.split()
             if len(p) >= 10 and p[2].startswith("<Link#") and p[0] not in res:
                 try:
-                    res[p[0]] = {"rx": int(p[-5]), "tx": int(p[-2]), "rx_err": int(p[-6]) if p[-6].isdigit() else 0,
-                                 "tx_err": int(p[-3]) if p[-3].isdigit() else 0, "rx_pkts": int(p[-7]), "tx_pkts": int(p[-4])}
+                    res[p[0]] = {"rx": int(p[-5]), "tx": int(p[-2]), "rx_err": int(p[ie]) if p[ie].isdigit() else 0,
+                                 "tx_err": int(p[-3]) if p[-3].isdigit() else 0, "rx_pkts": int(p[ie - 1]), "tx_pkts": int(p[-4])}
                 except ValueError:
                     pass
     else:
@@ -437,7 +447,7 @@ def counters():
 
 
 def iface_bytes(name):
-    if IS_MAC:
+    if BSDISH:
         for line in run(["netstat", "-ibn", "-I", name]).splitlines()[1:]:
             p = line.split()
             if len(p) >= 10 and p[2].startswith("<Link#"):
@@ -535,6 +545,12 @@ def proxy_info():
 
 def firewall_info():
     f = {}
+    if IS_BSD:
+        f["pf"] = "on" if IS_PFSENSE else ("on" if IS_ROOT and "Enabled" in run(["pfctl", "-s", "info"]) else "unknown")
+        if IS_PFSENSE:
+            f["platform"] = "pfSense"
+        f["on"] = True if f["pf"] == "on" else None
+        return f
     if IS_MAC:
         fw = "/usr/libexec/ApplicationFirewall/socketfilterfw"
         st = run([fw, "--getglobalstate"])
@@ -570,8 +586,10 @@ def firewall_info():
 
 # ─────────────────────────────────────────────── probes ──
 def ping(host, count=10, interval=0.2, timeout_ms=1000, size=None, df=False):
+    if IS_BSD and not IS_ROOT and interval < 1:
+        interval, count = 1, min(count, 8)
     cmd = ["ping", "-n", "-c", str(count), "-i", str(interval)]
-    cmd += ["-W", str(timeout_ms)] if IS_MAC else ["-W", str(max(1, timeout_ms // 1000))]
+    cmd += ["-W", str(timeout_ms)] if BSDISH else ["-W", str(max(1, timeout_ms // 1000))]
     if size:
         cmd += ["-s", str(size)]
     if df:
@@ -721,6 +739,8 @@ def ssdp(timeout=2.0):
 
 
 def path_mtu(host):
+    if IS_BSD and not IS_ROOT:
+        return None  # FreeBSD: large DF pings need root
     if ping(host, 1, 0.2, 800, size=1472, df=True)["recv"]:
         return 1500
     lo, hi = 548, 1472
@@ -884,7 +904,7 @@ def oui(mac):
 
 def arp_table():
     res = {}
-    if IS_MAC:
+    if BSDISH:
         for m in re.finditer(r"\((\S+)\) at (\S+) on (\S+)", run(["arp", "-an"])):
             ip, mac, dev = m.groups()
             if "incomplete" in mac:
@@ -908,7 +928,7 @@ def arp_table():
 
 
 def ping1(ip, timeout_ms=800):
-    cmd = ["ping", "-n", "-c", "1"] + (["-W", str(timeout_ms)] if IS_MAC else ["-W", "1"]) + [ip]
+    cmd = ["ping", "-n", "-c", "1"] + (["-W", str(timeout_ms)] if BSDISH else ["-W", "1"]) + [ip]
     m = re.search(r"time[=<]([\d.]+)", run(cmd, timeout=3))
     return float(m.group(1)) if m else None
 
@@ -1018,6 +1038,15 @@ def host_sockets():
                 else:
                     loc, _, rem = name.partition("->")
                     lst.append({"proc": cmd, "pid": pid, "local": loc, "remote": rem})
+    elif IS_BSD and have("sockstat"):
+        for line in run(["sockstat", "-4", "-6", "-l", "-P", "tcp"]).splitlines()[1:]:
+            p = line.split()
+            if len(p) >= 7:
+                listen.append({"proc": p[1], "pid": p[2], "addr": p[5]})
+        for line in run(["sockstat", "-4", "-6", "-c", "-P", "tcp"]).splitlines()[1:]:
+            p = line.split()
+            if len(p) >= 7 and p[6] not in ("*:*",):
+                est.append({"proc": p[1], "pid": p[2], "local": p[5], "remote": p[6]})
     elif have("ss"):
         for line in run(["ss", "-H", "-ltnp"]).splitlines():
             p = line.split()
@@ -1273,6 +1302,9 @@ def findings(R, args):
     vpn = [i for i in (R.get("ifs") or {}).values() if i["kind"] == "vpn" and i["ipv4"]]
     if vpn:
         add("info", "VPN tunnel up: " + ", ".join(i["name"] for i in vpn), "results may reflect the VPN path")
+    if IS_PFSENSE and not IS_ROOT and os.access("/cf/conf/config.xml", os.R_OK):
+        add("high", "pfSense config.xml is readable by non-root users",
+            "/cf/conf/config.xml holds password hashes, VPN keys and cert private keys: chmod 600 it (re-check after upgrades)")
     if not F or all(f["sev"] in ("info", "good") for f in F):
         add("good", "no real problems found", "")
     F.sort(key=lambda f: SEV_ORDER[f["sev"]])
@@ -1577,6 +1609,8 @@ class Pinger:
     def __init__(self, host, interval=1.0):
         self.host = host
         self.samples = deque(maxlen=4000)
+        if IS_BSD and not IS_ROOT:
+            interval = max(1.0, interval)
         cmd = ["ping", "-n", "-i", str(interval)]
         if IS_LINUX:
             cmd.append("-O")
@@ -2013,10 +2047,14 @@ def _in(ip, net):
 
 # ─────────────────────────────────────────────── gateway mode (router: UDM / Linux) ──
 def is_router():
+    if IS_BSD:
+        return run(["sysctl", "-n", "net.inet.ip.forwarding"]).strip() == "1"
     return IS_LINUX and os.access("/proc/net/nf_conntrack", os.R_OK) and readf("/proc/sys/net/ipv4/ip_forward") == "1"
 
 
 def wan_links(ifs):
+    if IS_BSD:
+        return bsd_wans(ifs)
     wans, seen = [], set()
     for line in run(["ip", "-4", "route", "show", "table", "all"]).splitlines():
         if not line.startswith("default"):
@@ -2044,23 +2082,172 @@ def wan_marks(wans):
     return marks
 
 
+def bsd_wans(ifs):
+    """pfSense: one dpinger per gateway (dpinger_NAME~srcip~monitorip.sock); else the default route"""
+    ip2if = {}
+    for n, i in ifs.items():
+        for a in i.get("ipv4", []):
+            ip2if[a.split("/")[0]] = n
+    wans = []
+    for path in sorted(os.listdir("/var/run")) if os.path.isdir("/var/run") else []:
+        m = re.match(r"^dpinger_(.+?)~([\d.]+)~([\d.]+)\.sock$", path)
+        if m:
+            name, src, mon = m.groups()
+            wans.append({"iface": ip2if.get(src, name), "name": name, "ip": src, "gw": mon, "sock": "/var/run/" + path, "table": name})
+    if not wans:
+        for r in default_routes():
+            ip = ((ifs.get(r["iface"]) or {}).get("ipv4") or [""])[0].split("/")[0]
+            wans.append({"iface": r["iface"], "name": r["iface"], "ip": ip, "gw": r["gateway"], "table": "main"})
+    return wans
+
+
+class DpingerReader:
+    """pfSense gateway monitor: latency/loss per WAN without root"""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.samples = deque(maxlen=4000)
+        self.loss = None
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while True:
+            try:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(2)
+                s.connect(self.sock)
+                data = s.recv(256).decode(errors="replace").split()
+                s.close()
+                if len(data) >= 4:
+                    self.samples.append((time.time(), int(data[1]) / 1000.0))
+                    self.loss = float(data[3])
+            except Exception:
+                pass
+            time.sleep(1)
+
+    def since(self, t0, t1=None):
+        t1 = t1 or time.time()
+        return [v for t, v in self.samples if t0 <= t <= t1]
+
+    def stop(self):
+        pass
+
+
+class PfStateSampler:
+    """pfSense / FreeBSD (root): per-device bytes from pf states (pfctl -ss -v)"""
+
+    def __init__(self, wans, ifs, interval=2.0):
+        self.wan_by_ip = {w["ip"]: w["iface"] for w in wans if w["ip"]}
+        self.wan_ifs = {w["iface"] for w in wans}
+        self.own = {a.split("/")[0] for i in ifs.values() for a in i.get("ipv4", [])}
+        self.interval = interval
+        self.prev = {}
+        self.lock = threading.Lock()
+        self.latest = None
+        self.flows = 0
+        self.parse_ms = 0
+        self.err = None if IS_ROOT else "per-device needs root on pfSense: sudo python3.11 netaudit.py live"
+        if IS_ROOT:
+            threading.Thread(target=self._loop, daemon=True).start()
+
+    HEAD = re.compile(r"^(\S+) (\S+) (\S+?)(?: \((\S+?)\))? (->|<-) (\S+?)(?: \((\S+?)\))?\s+\S+:\S+\s*$")
+
+    @staticmethod
+    def _ip(ap):
+        m = re.match(r"^\[?([0-9a-fA-F.:]+?)\]?[:\[](\d+)\]?$", ap or "")
+        return (m.group(1), m.group(2)) if m else ((ap or "").split(":")[0], "")
+
+    def _loop(self):
+        while True:
+            t = time.time()
+            out = run(["pfctl", "-ss", "-v"], timeout=20)
+            cur, devs, flows = {}, defaultdict(lambda: {"down": 0, "up": 0, "wan": set(), "flows": 0}), []
+            hd = None
+            for line in out.splitlines():
+                if not line.startswith((" ", "\t")):
+                    hd = self.HEAD.match(line)
+                    continue
+                if not hd:
+                    continue
+                b = re.search(r"(\d+):(\d+) bytes", line)
+                if b:
+                    hd_bytes = (int(b.group(1)), int(b.group(2)))
+                    hd = (hd, hd_bytes)
+                    continue
+                i = re.search(r"id: ([0-9a-f]+)", line)
+                if not i or not isinstance(hd, tuple):
+                    continue
+                (m, (a_b, b_b)) = hd
+                hd = None
+                ifn, proto, left, left_orig, arrow, right, right_orig = m.groups()
+                if arrow != "->":
+                    continue                       # count each flow once: its outbound state
+                src_ip, _ = self._ip(left_orig or left)
+                nat_ip, _ = self._ip(left)
+                dst_ip, dport = self._ip(right)
+                if src_ip in self.own or ip_class(src_ip) != "private" or ip_class(dst_ip) == "private":
+                    continue
+                wan = self.wan_by_ip.get(nat_ip) or (ifn if ifn in self.wan_ifs else "?")
+                key = i.group(1)
+                cur[key] = (a_b, b_b)
+                pv = self.prev.get(key)
+                if pv is None:
+                    if not self.prev:
+                        continue
+                    pv = (0, 0)
+                du, dd = a_b - pv[0], b_b - pv[1]
+                if du < 0 or dd < 0:
+                    du, dd = a_b, b_b
+                d = devs[src_ip]
+                d["flows"] += 1
+                if du or dd:
+                    d["down"] += dd
+                    d["up"] += du
+                    d["wan"].add(wan)
+                    flows.append((dd + du, src_ip, dst_ip, dport, proto, dd, du, wan))
+            first = not self.prev
+            self.prev = cur
+            self.flows = len(cur)
+            self.parse_ms = (time.time() - t) * 1000
+            if not first:
+                flows.sort(reverse=True)
+                with self.lock:
+                    self.latest = (time.time(), dict(devs), flows[:50])
+            time.sleep(max(0.1, self.interval - (time.time() - t)))
+
+    def take(self):
+        with self.lock:
+            v, self.latest = self.latest, None
+        return v
+
+
 def parse_plans(plan_arg, wans):
     if not plan_arg:
         return {}
     if "=" not in str(plan_arg):
         return {w["iface"]: int(plan_arg) for w in wans}
     out = {}
+    alias = {w.get("name", w["iface"]): w["iface"] for w in wans}
     for part in str(plan_arg).split(","):
         k, _, v = part.partition("=")
         if v.strip().isdigit():
-            out[k.strip()] = int(v)
+            out[alias.get(k.strip(), k.strip())] = int(v)
     return out
 
 
 def dhcp_names():
     names = {}
-    for path in ("/run/dnsmasq.lease", "/data/udapi-config/dnsmasq.lease", "/var/lib/misc/dnsmasq.leases",
-                 "/var/lib/dhcp/dhcpd.leases"):
+    for path in ("/var/lib/kea/dhcp4.leases", "/var/dhcpd/var/db/dhcpd.leases"):
+        txt = readf(path)
+        for m in re.finditer(r"^(\d+\.\d+\.\d+\.\d+),([0-9a-f:]{17}),[^,]*,\d+,\d+,\d+,\d+,\d+,([^,]*)", txt, re.M):
+            if m.group(3):
+                names[m.group(1)] = {"name": m.group(3).rstrip("."), "mac": mac_norm(m.group(2))}
+        for m in re.finditer(r"lease (\S+) \{(.*?)\}", txt, re.S):
+            h = re.search(r'client-hostname "([^"]+)"', m.group(2))
+            mac = re.search(r"hardware ethernet (\S+);", m.group(2))
+            if h:
+                names[m.group(1)] = {"name": h.group(1), "mac": mac_norm(mac.group(1)) if mac else ""}
+    for path in ("/run/dnsmasq.lease", "/data/udapi-config/dnsmasq.lease", "/var/lib/misc/dnsmasq.leases"):
         for line in readf(path).splitlines():
             p = line.split()
             if len(p) >= 4 and p[3] != "*":
@@ -2091,6 +2278,7 @@ class GatewaySampler:
         self.lock = threading.Lock()
         self.latest = None
         self.acct = readf("/proc/sys/net/netfilter/nf_conntrack_acct") == "1"
+        self.err = None if self.acct else "conntrack accounting is off: sysctl net.netfilter.nf_conntrack_acct=1"
         self.flows = 0
         self.parse_ms = 0
         threading.Thread(target=self._loop, daemon=True).start()
@@ -2205,8 +2393,13 @@ def cmd_gateway(args):
         print(c("no WAN default routes found", "bad"))
         return
     plans = parse_plans(args.plan_map, wans)
-    gs = GatewaySampler(wans, ifs, args.interval)
-    pingers = {w["iface"]: IfacePinger(w["gw"], w["iface"]) for w in wans if w["gw"]}
+    if IS_BSD:
+        args.interval = max(args.interval, 2.0)
+        gs = PfStateSampler(wans, ifs, args.interval)
+        pingers = {w["iface"]: DpingerReader(w["sock"]) if w.get("sock") else Pinger(w["gw"], 1.0) for w in wans if w["gw"]}
+    else:
+        gs = GatewaySampler(wans, ifs, args.interval)
+        pingers = {w["iface"]: IfacePinger(w["gw"], w["iface"]) for w in wans if w["gw"]}
     leases = dhcp_names()
     neigh = arp_table()
     host = socket.gethostname()
@@ -2332,28 +2525,34 @@ def cmd_gateway(args):
             W = min(Wt, 150)
             L = []
             title = (grad(" NETAUDIT ", bold=True) + c("gateway", "pink", True) + c(" ▸ ", "mute") + c(host, "fg", True)
+                     + (c(" pfSense", "cy") if IS_PFSENSE else "")
                      + c(f"  {len(wans)} WAN · {len(leases)} leases · {gs.flows} flows", "dim"))
             right = c(time.strftime("%H:%M:%S"), "dim") + ("  " + c(" PAUSED ", "warn", True) if paused else "")
             L.append(title + " " * max(1, W - vlen(title) - vlen(right)) + right)
             L.append("")
-            sw = max(8, W - (100 if plans else 76))
+            sw = max(8, W - (114 if plans else 90))
             body = []
             for w in wans:
                 h = wh[w["iface"]]
                 pl = plans.get(w["iface"])
                 gl = pingers[w["iface"]].since(now - 2) if w["iface"] in pingers else []
                 glat = next((x for x in reversed(gl) if x is not None), None) if gl else None
-                head = c(f"{w['iface']:<9}", "acc2", True) + c(f"{w['ip']:<15}", "dim")
+                lab = w.get("name") or w["iface"]
+                lab = lab if lab == w["iface"] else f"{lab[:12]} {w['iface']}"
+                head = c(f"{lab[:20]:<21}", "acc2", True) + c(f"{w['ip']:<15}", "dim")
                 for arrow, key, hist, pk in (("↓", "acc", h["down"], h["peak"][0]), ("↑", "acc2", h["up"], h["peak"][1])):
                     v = hist[-1] if hist else 0
                     top_ = max(pl * 1e6 if pl else 0, max(hist) if hist else 1, 1)
-                    row = (head if arrow == "↓" else " " * 24) + c(f" {arrow} ", key, True) + pad(c(hbits(v), key, True), 11, True) + " " + spark(hist, sw, hi=top_)
+                    row = (head if arrow == "↓" else " " * 36) + c(f" {arrow} ", key, True) + pad(c(hbits(v), key, True), 11, True) + " " + spark(hist, sw, hi=top_)
                     row += c("  peak ", "dim") + pad(hbits(pk), 10, True)
                     if pl:
                         f_ = v / (pl * 1e6)
                         row += "  " + bar(f_, 10, "acc", "warn" if f_ > .8 else "acc2") + c(f" {f_ * 100:3.0f}% of {pl}", "warn" if f_ > .8 else "fg")
                     if arrow == "↓":
                         row += c("   gw ", "dim") + c(ms(glat), lat_rgb(glat, 5, 40))
+                        lo = getattr(pingers.get(w["iface"]), "loss", None)
+                        if lo is not None:
+                            row += c(f" loss {lo:.0f}%", "bad" if lo else "dim")
                     else:
                         row += c(f"   Σ ↓{hbytes(h['tot'][0])} ↑{hbytes(h['tot'][1])}", "dim")
                     body.append(row)
@@ -2374,7 +2573,7 @@ def cmd_gateway(args):
             body = table([("DEVICE", 15, "l"), ("NAME", None, "l"), ("VENDOR", 18, "l"), ("WAN", 9, "l"), ("↓ NOW", 11, "r"), ("↑ NOW", 11, "r"),
                           ("PULLED ↓ / SENT ↑", 21, "r"), ("SHARE", 8, "l"), ("ACTIVITY", 10, "l")], rows, W - 4)
             if not rows:
-                body.append(c("collecting… (first sample needs 2 reads)", "dim"))
+                body.append(c(gs.err, "warn") if getattr(gs, "err", None) else c("collecting… (first sample needs 2 reads)", "dim"))
             cv = (sum(cov) / len(cov)) if cov else None
             covtxt = ("coverage ≈100% of WAN ↓" if cv is not None and cv >= 0.92 else f"coverage {cv * 100:.0f}% of WAN ↓") if cv is not None else "coverage —"
             L += panel("DEVICES ⇄ GATEWAY", body, W, accent="acc", sub=f"{len(dev_tot)} seen · sort: {mode} [s] · {covtxt}")
@@ -2387,7 +2586,7 @@ def cmd_gateway(args):
                 body.append(c("no active flows this second", "dim"))
             L += panel("TOP FLOWS", body, W, accent="acc2", sub="right now")
             foot = (c(" [q]", "acc") + c("uit ", "dim") + c("[s]", "acc") + c("ort ", "dim") + c("[p]", "acc") + c("ause ", "dim") + c("[r]", "acc") + c("eset ", "dim"))
-            note = f"conntrack {gs.flows} flows parsed in {gs.parse_ms:.0f} ms · LAN→WAN only (inter-VLAN not counted)"
+            note = f"{'pf states' if IS_BSD else 'conntrack'} {gs.flows} flows parsed in {gs.parse_ms:.0f} ms · LAN→WAN only (inter-VLAN not counted)"
             if cv is not None and cv < 0.75:
                 note += " · low coverage: hardware offload skips counters"
             if args.log:

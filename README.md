@@ -1,7 +1,7 @@
 # netaudit
 
 Network audit + bandwidth observer for the terminal. One Python file, standard library only.
-Runs on macOS and Linux (Kali, Ubuntu, WSL). made by aning.
+Runs on macOS, Linux (Kali, Ubuntu, WSL) and FreeBSD / pfSense. made by aning.
 
 ```
 netaudit                  full audit: host, interfaces, Wi-Fi, gateway services, DNS, ISP path, LAN devices, findings + score
@@ -42,6 +42,18 @@ netaudit live --duration 3600 --log udm.csv         record 1 hour unattended; wr
 - top flows: which device pulls from which server right now
 - coverage %: device totals vs WAN counters (hardware offload can hide flows from conntrack)
 - counts LAN ↔ internet only; inter-VLAN traffic is skipped
+
+## on pfSense
+
+```
+python3.11 netaudit.py                                   audit (pf, WANs, VLANs, OpenVPN, gateway, DNS)
+python3.11 netaudit.py live --plan WAN_GW=1000           every WAN gateway vs its plan, latency + loss from dpinger
+sudo python3.11 netaudit.py live                         + every device and top flows (reads pf states, needs root)
+```
+
+WANs are found from pfSense's gateway monitors (`/var/run/dpinger_*`), so `--plan` takes the gateway
+name or the interface (`--plan WAN_GW=1000,ix2=500`). Without root you get WAN throughput, latency and
+loss; per-device usage needs `pfctl`, i.e. sudo.
 
 ## options
 
