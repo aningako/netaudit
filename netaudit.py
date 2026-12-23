@@ -15,7 +15,7 @@ import string, struct, subprocess, sys, tempfile, textwrap, threading, time
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, wait
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 IS_MAC = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
 IS_BSD = sys.platform.startswith(("freebsd", "openbsd", "netbsd"))
@@ -2180,21 +2180,31 @@ class PfStateSampler:
                 (m, (a_b, b_b)) = hd
                 hd = None
                 ifn, proto, left, left_orig, arrow, right, right_orig = m.groups()
-                if arrow != "->":
-                    continue                       # count each flow once: its outbound state
-                src_ip, _ = self._ip(left_orig or left)
-                nat_ip, _ = self._ip(left)
-                dst_ip, dport = self._ip(right)
+                if arrow == "->":
+                    # FreeBSD prints "stack (wire)": client first, NAT address in brackets; accept either order
+                    a_ip, a_port = self._ip(left)
+                    b_ip, _ = self._ip(left_orig) if left_orig else (None, "")
+                    if b_ip and ip_class(a_ip) != "private" and ip_class(b_ip) == "private":
+                        a_ip, b_ip = b_ip, a_ip
+                    src_ip, sport, nat_ip = a_ip, a_port, (b_ip or a_ip)
+                    dst_ip, dport = self._ip(right)
+                else:                                  # inbound copy on the LAN side: "dst <- src"
+                    src_ip, sport = self._ip(right)
+                    dst_ip, dport = self._ip(left)
+                    nat_ip = None
                 if src_ip in self.own or ip_class(src_ip) != "private" or ip_class(dst_ip) == "private":
                     continue
+                k4 = (proto, src_ip, sport, dst_ip, dport)
                 wan = self.wan_by_ip.get(nat_ip) or (ifn if ifn in self.wan_ifs else "?")
-                key = i.group(1)
-                cur[key] = (a_b, b_b)
-                pv = self.prev.get(key)
+                if arrow == "->" or k4 not in cur:     # one record per connection, outbound copy preferred
+                    cur[k4] = (a_b, b_b, wan if wan != "?" else (cur.get(k4, (0, 0, "?"))[2]))
+            for k4, (a_b, b_b, wan) in cur.items():
+                proto, src_ip, sport, dst_ip, dport = k4
+                pv = self.prev.get(k4)
                 if pv is None:
                     if not self.prev:
                         continue
-                    pv = (0, 0)
+                    pv = (0, 0, wan)
                 du, dd = a_b - pv[0], b_b - pv[1]
                 if du < 0 or dd < 0:
                     du, dd = a_b, b_b
@@ -2530,7 +2540,8 @@ def cmd_gateway(args):
             right = c(time.strftime("%H:%M:%S"), "dim") + ("  " + c(" PAUSED ", "warn", True) if paused else "")
             L.append(title + " " * max(1, W - vlen(title) - vlen(right)) + right)
             L.append("")
-            sw = max(8, W - (114 if plans else 90))
+            narrow = W < 125
+            sw = 0 if narrow else max(8, W - (114 if plans else 90))
             body = []
             for w in wans:
                 h = wh[w["iface"]]
@@ -2539,24 +2550,26 @@ def cmd_gateway(args):
                 glat = next((x for x in reversed(gl) if x is not None), None) if gl else None
                 lab = w.get("name") or w["iface"]
                 lab = lab if lab == w["iface"] else f"{lab[:12]} {w['iface']}"
-                head = c(f"{lab[:20]:<21}", "acc2", True) + c(f"{w['ip']:<15}", "dim")
+                hw = 14 if narrow else 36
+                head = c(f"{lab[:20]:<21}", "acc2", True) + c(f"{w['ip']:<15}", "dim") if not narrow else c(f"{lab[:13]:<14}", "acc2", True)
                 for arrow, key, hist, pk in (("↓", "acc", h["down"], h["peak"][0]), ("↑", "acc2", h["up"], h["peak"][1])):
                     v = hist[-1] if hist else 0
                     top_ = max(pl * 1e6 if pl else 0, max(hist) if hist else 1, 1)
-                    row = (head if arrow == "↓" else " " * 36) + c(f" {arrow} ", key, True) + pad(c(hbits(v), key, True), 11, True) + " " + spark(hist, sw, hi=top_)
-                    row += c("  peak ", "dim") + pad(hbits(pk), 10, True)
+                    row = (head if arrow == "↓" else " " * hw) + c(f" {arrow} ", key, True) + pad(c(hbits(v), key, True), 11, True)
+                    if not narrow:
+                        row += " " + spark(hist, sw, hi=top_) + c("  peak ", "dim") + pad(hbits(pk), 10, True)
                     if pl:
                         f_ = v / (pl * 1e6)
-                        row += "  " + bar(f_, 10, "acc", "warn" if f_ > .8 else "acc2") + c(f" {f_ * 100:3.0f}% of {pl}", "warn" if f_ > .8 else "fg")
+                        row += "  " + bar(f_, 6 if narrow else 10, "acc", "warn" if f_ > .8 else "acc2") + c(f" {f_ * 100:3.0f}%" + ("" if narrow else f" of {pl}"), "warn" if f_ > .8 else "fg")
                     if arrow == "↓":
-                        row += c("   gw ", "dim") + c(ms(glat), lat_rgb(glat, 5, 40))
+                        row += c("  gw " if narrow else "   gw ", "dim") + c(ms(glat), lat_rgb(glat, 5, 40))
                         lo = getattr(pingers.get(w["iface"]), "loss", None)
                         if lo is not None:
                             row += c(f" loss {lo:.0f}%", "bad" if lo else "dim")
                     else:
-                        row += c(f"   Σ ↓{hbytes(h['tot'][0])} ↑{hbytes(h['tot'][1])}", "dim")
+                        row += c(f"  Σ ↓{hbytes(h['tot'][0])} ↑{hbytes(h['tot'][1])}", "dim")
                     body.append(row)
-            L += panel("WAN LINKS", body, W, accent="pink", sub=f"session {hdur(now - t_start)}" + ("" if plans else " · --plan 1000 for % of plan"))
+            L += panel("WAN LINKS", body, W, accent="pink", sub=f"session {hdur(now - t_start)}" + ("" if plans or narrow else " · --plan 1000 for % of plan"))
             rows_left = max(4, Ht - len(L) - 7)
             ndev = max(3, int(rows_left * 0.62))
             nfl = max(2, rows_left - ndev - 1)
@@ -2567,21 +2580,34 @@ def cmd_gateway(args):
             for ip in sorted(dev_tot, key=keyf)[:ndev]:
                 n_ = dev_now.get(ip, (0, 0))
                 mac = dmac(ip)
-                rows.append([c(ip, "fg"), c(dname(ip) or "—", "fg", True), c(oui(mac)[:18] if mac else "", "acc2"), c("+".join(sorted(dev_wan[ip])), "dim"),
-                             c(hbits(n_[0]), "acc" if n_[0] else "mute"), c(hbits(n_[1]), "acc2" if n_[1] else "mute"),
-                             c(f"{hbytes(dev_tot[ip][0])} / {hbytes(dev_tot[ip][1])}", "fg"), bar(sum(n_) / tot_now, 8), spark(dev_hist[ip], 10)])
-            body = table([("DEVICE", 15, "l"), ("NAME", None, "l"), ("VENDOR", 18, "l"), ("WAN", 9, "l"), ("↓ NOW", 11, "r"), ("↑ NOW", 11, "r"),
-                          ("PULLED ↓ / SENT ↑", 21, "r"), ("SHARE", 8, "l"), ("ACTIVITY", 10, "l")], rows, W - 4)
+                if narrow:
+                    rows.append([c(ip, "fg"), c(dname(ip) or "—", "fg", True), c(hbits(n_[0]), "acc" if n_[0] else "mute"),
+                                 c(hbits(n_[1]), "acc2" if n_[1] else "mute"), c(hbytes(dev_tot[ip][0]), "fg"), c(hbytes(dev_tot[ip][1]), "dim")])
+                else:
+                    rows.append([c(ip, "fg"), c(dname(ip) or "—", "fg", True), c(oui(mac)[:18] if mac else "", "acc2"), c("+".join(sorted(dev_wan[ip])), "dim"),
+                                 c(hbits(n_[0]), "acc" if n_[0] else "mute"), c(hbits(n_[1]), "acc2" if n_[1] else "mute"),
+                                 c(f"{hbytes(dev_tot[ip][0])} / {hbytes(dev_tot[ip][1])}", "fg"), bar(sum(n_) / tot_now, 8), spark(dev_hist[ip], 10)])
+            if narrow:
+                body = table([("DEVICE", 13, "l"), ("NAME", None, "l"), ("↓ NOW", 10, "r"), ("↑ NOW", 10, "r"), ("PULLED", 9, "r"), ("SENT", 9, "r")], rows, W - 4)
+            else:
+                body = table([("DEVICE", 15, "l"), ("NAME", None, "l"), ("VENDOR", 18, "l"), ("WAN", 9, "l"), ("↓ NOW", 11, "r"), ("↑ NOW", 11, "r"),
+                              ("PULLED ↓ / SENT ↑", 21, "r"), ("SHARE", 8, "l"), ("ACTIVITY", 10, "l")], rows, W - 4)
             if not rows:
                 body.append(c(gs.err, "warn") if getattr(gs, "err", None) else c("collecting… (first sample needs 2 reads)", "dim"))
             cv = (sum(cov) / len(cov)) if cov else None
             covtxt = ("coverage ≈100% of WAN ↓" if cv is not None and cv >= 0.92 else f"coverage {cv * 100:.0f}% of WAN ↓") if cv is not None else "coverage —"
-            L += panel("DEVICES ⇄ GATEWAY", body, W, accent="acc", sub=f"{len(dev_tot)} seen · sort: {mode} [s] · {covtxt}")
+            L += panel("DEVICES ⇄ GATEWAY", body, W, accent="acc", sub=(f"{len(dev_tot)} seen · {mode}" if narrow else f"{len(dev_tot)} seen · sort: {mode} [s] · {covtxt}"))
             rows = []
             for _, client, remote, port, proto, dd, du, wan in top_flows[:nfl]:
-                rows.append([c(dname(client) or client, "fg"), c(client, "dim"), c(f"{remote}:{port}", "acc2"), c(rname(remote)[:40], "dim"), c(proto, "dim"),
-                             c(hbits(dd * 8 / args.interval), "acc"), c(hbits(du * 8 / args.interval), "acc2"), c(wan, "dim")])
-            body = table([("FROM", 18, "l"), ("IP", 15, "l"), ("TO", 21, "l"), ("REMOTE NAME", None, "l"), ("", 4, "l"), ("↓ NOW", 11, "r"), ("↑ NOW", 11, "r"), ("WAN", 9, "l")], rows, W - 4)
+                if narrow:
+                    rows.append([c(dname(client) or client, "fg"), c(f"{remote}:{port}", "acc2"), c(hbits(dd * 8 / args.interval), "acc"), c(hbits(du * 8 / args.interval), "acc2")])
+                else:
+                    rows.append([c(dname(client) or client, "fg"), c(client, "dim"), c(f"{remote}:{port}", "acc2"), c(rname(remote)[:40], "dim"), c(proto, "dim"),
+                                 c(hbits(dd * 8 / args.interval), "acc"), c(hbits(du * 8 / args.interval), "acc2"), c(wan, "dim")])
+            if narrow:
+                body = table([("FROM", None, "l"), ("TO", 21, "l"), ("↓ NOW", 10, "r"), ("↑ NOW", 10, "r")], rows, W - 4)
+            else:
+                body = table([("FROM", 18, "l"), ("IP", 15, "l"), ("TO", 21, "l"), ("REMOTE NAME", None, "l"), ("", 4, "l"), ("↓ NOW", 11, "r"), ("↑ NOW", 11, "r"), ("WAN", 9, "l")], rows, W - 4)
             if not rows:
                 body.append(c("no active flows this second", "dim"))
             L += panel("TOP FLOWS", body, W, accent="acc2", sub="right now")
