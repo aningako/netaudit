@@ -1,4 +1,10 @@
-#!/usr/bin/env python3
+#!/bin/sh
+"""":
+for p in python3 python3.13 python3.12 python3.11 python3.10 python3.9 python; do
+  command -v "$p" >/dev/null 2>&1 && exec "$p" "$0" "$@"
+done
+echo "netaudit: no python3 found" >&2; exit 1
+"""
 """
 netaudit - network audit + bandwidth observer for the terminal.
 
@@ -15,7 +21,7 @@ import string, struct, subprocess, sys, tempfile, textwrap, threading, time
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, wait
 
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 IS_MAC = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
 IS_BSD = sys.platform.startswith(("freebsd", "openbsd", "netbsd"))
